@@ -1,10 +1,14 @@
 ## Interface: 16001
 ## Title: GSC Twitch Emotes
-## Notes: Custom static and animated emote pack for Twitch Emotes v2. Runs alongside Giga Twitch Emotes.
-## Version: 1.2.0
-## SavedVariables: GSCTwitchEmotes_Settings
-## Dependencies: TwitchEmotes
+## Notes: Standalone custom static and animated emote pack. No longer requires TwitchEmotesV2.
+## Version: 1.6.3
+## Author: GSC
+## SavedVariables: GSCTwitchEmotes_Settings, GSCTwitchEmotes_ProfDB
+## OptionalDeps: TwitchEmotes, LibStub, LibDataBroker-1.1, LibDBIcon-1.0, SexyMap
 
+core.lua
 emotes.lua
 animation.lua
+autocomplete.lua
+professions.lua
 main.lua

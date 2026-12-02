@@ -1,4 +1,5 @@
 local addonName = ...
+local ns = select(2, ...)
 
 local BUTTON_NAME = "GSCTwitchEmotes"
 local LDB_BUTTON_NAME = "LibDBIcon10_" .. BUTTON_NAME
@@ -34,7 +35,6 @@ local registeredEmotes = {}
 local animatorWrapped = false
 local autocompleteWrapped = false
 local autocompleteRebuilt = false
-local minimapMenu = nil
 
 local LDB = nil
 local LDBIcon = nil
@@ -55,6 +55,30 @@ local emoteCells = {}
 local browserPageText = nil
 local browserPrevButton = nil
 local browserNextButton = nil
+
+-- Emotes / Professions tabs along the top of the window.
+local browserTab = "emotes"
+local browserTitleText = nil
+local browserContentFrame = nil
+local browserDisabledButton = nil
+local browserTabs = {}
+
+-- "Disabled Emotes" panel (opened from the button in the browser's top-left).
+local DISABLED_COLUMNS = 2
+local DISABLED_ROWS = 15
+local DISABLED_PER_PAGE = DISABLED_COLUMNS * DISABLED_ROWS
+local DISABLED_COL_WIDTH = 272
+local DISABLED_ROW_HEIGHT = 28
+local DISABLED_ICON_HEIGHT = 24
+local disabledPanel = nil
+local disabledRows = {}
+local disabledPageText = nil
+local disabledCountText = nil
+local disabledPrevButton = nil
+local disabledNextButton = nil
+local disabledSearchBox = nil
+local disabledPage = 1
+local disabledFilter = ""
 
 local OWN_TAG_PATTERN = "(|TInterface\\AddOns\\GSCTwitchEmotes\\.-|t)"
 
@@ -103,40 +127,101 @@ local function EnsureSettings()
     end
 
     GSCTwitchEmotes_Settings.minimap.hide = (GSCTwitchEmotes_Settings.minimapMode == "never")
+
+    -- Emotes the player switched off: [name] = true
+    if type(GSCTwitchEmotes_Settings.disabledEmotes) ~= "table" then
+        GSCTwitchEmotes_Settings.disabledEmotes = {}
+    end
 end
 
-local function CopyAnimationMetadata()
-    if type(TwitchEmotes_animation_metadata) ~= "table" then
-        TwitchEmotes_animation_metadata = {}
-    end
+local function IsEmoteDisabled(name)
+    return type(GSCTwitchEmotes_Settings) == "table"
+        and type(GSCTwitchEmotes_Settings.disabledEmotes) == "table"
+        and GSCTwitchEmotes_Settings.disabledEmotes[name] == true
+end
 
+local function CountDisabledEmotes()
+    local count = 0
+    if type(GSCTwitchEmotes_Settings) == "table" and type(GSCTwitchEmotes_Settings.disabledEmotes) == "table" then
+        for name, off in pairs(GSCTwitchEmotes_Settings.disabledEmotes) do
+            if off == true and GSCTwitchEmotes_emotes and GSCTwitchEmotes_emotes[name] then
+                count = count + 1
+            end
+        end
+    end
+    return count
+end
+
+-- Disabled emotes are removed from the active lookup tables so the name
+-- stays plain text in chat. Works with both the standalone tables and
+-- TwitchEmotes_emoticons when that addon is also loaded.
+local function ApplyDisabledEmotes()
+    for name in pairs(registeredEmotes) do
+        if IsEmoteDisabled(name) then
+            if type(GSC_emoticons) == "table" then
+                GSC_emoticons[name] = nil
+            end
+            if type(TwitchEmotes_emoticons) == "table" then
+                TwitchEmotes_emoticons[name] = nil
+            end
+        else
+            if type(GSC_emoticons) == "table" then
+                GSC_emoticons[name] = name
+            end
+            if type(TwitchEmotes_emoticons) == "table" then
+                TwitchEmotes_emoticons[name] = name
+            end
+        end
+    end
+end
+
+-- Optional: push our animation metadata into TwitchEmotes if it is present
+-- so both animators can see the same data. Safe to no-op when standalone.
+local function CopyAnimationMetadata()
     if type(GSCTwitchEmotes_animation_metadata) ~= "table" then return end
+    if type(TwitchEmotes_animation_metadata) ~= "table" then return end
 
     for path, meta in pairs(GSCTwitchEmotes_animation_metadata) do
-        if type(meta) ~= "table" or not meta.grid then
+        if type(meta) == "table" and not meta.grid then
             TwitchEmotes_animation_metadata[path] = meta
         end
     end
 end
 
 local function RebuildAutocomplete()
+    -- Prefer GSC's own installer (works standalone; also merges Twitch names
+    -- when AllTwitchEmoteNames exists). Falls back to the Twitch-only path.
+    if type(GSC_InstallAutocomplete) == "function" then
+        SafeCall(GSC_InstallAutocomplete)
+        autocompleteRebuilt = true
+        return
+    end
+
     local suggestions = {}
+    local seenSuggestion = {}
 
     for name in pairs(registeredEmotes) do
-        suggestions[#suggestions + 1] = name
+        if not seenSuggestion[name] then
+            seenSuggestion[name] = true
+            suggestions[#suggestions + 1] = name
+        end
     end
 
     if type(AllTwitchEmoteNames) == "table" then
         for _, name in ipairs(AllTwitchEmoteNames) do
-            suggestions[#suggestions + 1] = name
+            if not seenSuggestion[name] then
+                seenSuggestion[name] = true
+                suggestions[#suggestions + 1] = name
+            end
         end
     end
 
     table.sort(suggestions)
 
-    if not (Emoticons_Settings and Emoticons_Settings["ENABLE_AUTOCOMPLETE"]) then return end
     if type(SetupAutoComplete) ~= "function" then return end
-    if not Emoticons_RenderSuggestionFN then return end
+
+    local renderFN = GSC_RenderSuggestionFN or Emoticons_RenderSuggestionFN
+    local useTab = Emoticons_Settings and Emoticons_Settings["AUTOCOMPLETE_CONFIRM_WITH_TAB"]
 
     for i = 1, (NUM_CHAT_WINDOWS or 0) do
         local chat = _G["ChatFrame" .. i]
@@ -152,7 +237,7 @@ local function RebuildAutocomplete()
                         SafeCall(UpdateEmoteStats, suggestion, true, false, false)
                     end
                 end,
-                renderSuggestionFN = Emoticons_RenderSuggestionFN,
+                renderSuggestionFN = renderFN,
                 suggestionBiasFN = function(suggestion)
                     local stats = TwitchEmoteStatistics and TwitchEmoteStatistics[suggestion]
                     if type(stats) == "table" and tonumber(stats[1]) then
@@ -162,7 +247,7 @@ local function RebuildAutocomplete()
                 end,
                 interceptOnEnterPressed = true,
                 addSpace = true,
-                useTabToConfirm = Emoticons_Settings["AUTOCOMPLETE_CONFIRM_WITH_TAB"],
+                useTabToConfirm = useTab,
                 useArrowButtons = true,
             })
         end
@@ -200,19 +285,31 @@ local function WrapSetupAutoComplete()
 
     SetupAutoComplete = function(editbox, valueList, maxButtonCount, settings)
         if type(valueList) == "table" then
-            local seen = {}
+            -- Merge our names in and drop any duplicates, editing the list in
+            -- place because the other addons keep a reference to it.
+            local seen, unique = {}, {}
             for _, name in ipairs(valueList) do
-                seen[name] = true
+                if not seen[name] then
+                    seen[name] = true
+                    unique[#unique + 1] = name
+                end
             end
 
             for name in pairs(GSCTwitchEmotes_emotes or {}) do
                 if not seen[name] then
-                    valueList[#valueList + 1] = name
                     seen[name] = true
+                    unique[#unique + 1] = name
                 end
             end
 
-            table.sort(valueList)
+            table.sort(unique)
+
+            for i = #valueList, 1, -1 do
+                valueList[i] = nil
+            end
+            for i = 1, #unique do
+                valueList[i] = unique[i]
+            end
         end
 
         return original(editbox, valueList, maxButtonCount, settings)
@@ -225,15 +322,25 @@ local function RegisterEmotes()
     registeredEmotes = {}
 
     if type(GSCTwitchEmotes_emotes) ~= "table" then return end
-    if type(TwitchEmotes) ~= "table" or type(TwitchEmotes.AddEmote) ~= "function" then return end
+
+    local hasTwitch = type(TwitchEmotes) == "table" and type(TwitchEmotes.AddEmote) == "function"
+    local hasStandalone = type(GSC_AddEmote) == "function"
 
     for name, path in pairs(GSCTwitchEmotes_emotes) do
         if type(name) == "string" and type(path) == "string" then
-            SafeCall(TwitchEmotes.AddEmote, TwitchEmotes, name, name, path)
+            -- Always register into our own tables so we work standalone
+            if hasStandalone then
+                SafeCall(GSC_AddEmote, name, name, path)
+            end
+            -- Also register into TwitchEmotes when it is present (dual mode)
+            if hasTwitch then
+                SafeCall(TwitchEmotes.AddEmote, TwitchEmotes, name, name, path)
+            end
             registeredEmotes[name] = true
         end
     end
 
+    ApplyDisabledEmotes()
     MergeIntoAllTwitchEmoteNames()
     RebuildAutocomplete()
 end
@@ -322,6 +429,18 @@ local function HideMinimapButton()
     end
 end
 
+local hoverHideToken = 0
+local HOVER_HIDE_DELAY = 0.3
+
+local function IsMouseOverFrame(f)
+    return f ~= nil and type(f.IsMouseOver) == "function" and f:IsMouseOver() and true or false
+end
+
+-- Hover mode used to hide the button the instant the cursor left the minimap.
+-- Moving onto the button itself counts as leaving the minimap, so the button
+-- hid, the cursor was over the minimap again, the button showed again, and so
+-- on: flicker. Now a hide is delayed and cancelled if the cursor is back over
+-- the minimap or the button, and Show/Hide are only called on a real change.
 local function UpdateFallbackHover()
     if not LDBIcon then return end
     if not GSCTwitchEmotes_Settings then return end
@@ -336,11 +455,32 @@ local function UpdateFallbackHover()
         show = (minimapHover == true or buttonHover == true)
     end
 
+    hoverHideToken = hoverHideToken + 1    -- any new state cancels a pending hide
+
     if show then
         GSCTwitchEmotes_Settings.minimap.hide = false
-        ShowMinimapButton()
+        local button = GetMinimapLDBButton()
+        if not (button and type(button.IsShown) == "function" and button:IsShown()) then
+            ShowMinimapButton()
+        end
+        return
+    end
+
+    if mode == "hover" and C_Timer and type(C_Timer.After) == "function" then
+        local token = hoverHideToken
+        C_Timer.After(HOVER_HIDE_DELAY, function()
+            if token ~= hoverHideToken then return end
+            if minimapHover or buttonHover then return end
+            local button = GetMinimapLDBButton()
+            if IsMouseOverFrame(Minimap) or IsMouseOverFrame(button) then return end
+            if button and type(button.IsShown) == "function" and not button:IsShown() then return end
+            HideMinimapButton()
+        end)
     else
-        HideMinimapButton()
+        local button = GetMinimapLDBButton()
+        if not (button and type(button.IsShown) == "function" and not button:IsShown()) then
+            HideMinimapButton()
+        end
     end
 end
 
@@ -407,6 +547,39 @@ SetMinimapMode = function(mode, silent)
     return true
 end
 
+-- Point one browser icon at a flipbook frame. Uses the same texel convention
+-- as the base animator so menu frames match chat frames.
+local function SetBrowserCellFrame(cell, framenum)
+    local meta = cell.meta
+    if type(meta) ~= "table" or not meta.nFrames then return end
+
+    local frameWidth = tonumber(meta.frameWidth) or 32
+    local frameHeight = tonumber(meta.frameHeight) or 32
+    local imageWidth = tonumber(meta.imageWidth) or frameWidth
+    local imageHeight = tonumber(meta.imageHeight) or frameHeight
+
+    framenum = math.floor(framenum or 0) % meta.nFrames
+
+    if meta.grid and imageWidth > 0 and imageHeight > 0 then
+        local cols = tonumber(meta.cols) or 1
+        local rows = tonumber(meta.rows) or 1
+        local col = framenum % cols
+        local row = math.floor(framenum / cols) % rows
+        cell.icon:SetTexCoord(
+            (col * frameWidth) / imageWidth,
+            ((col + 1) * frameWidth) / imageWidth,
+            (row * frameHeight) / imageHeight,
+            ((row + 1) * frameHeight) / imageHeight
+        )
+    elseif imageHeight > 0 then
+        cell.icon:SetTexCoord(
+            0, 1,
+            (framenum * frameHeight) / imageHeight,
+            ((framenum + 1) * frameHeight) / imageHeight
+        )
+    end
+end
+
 local function UpdateEmoteBrowserPage()
     if not emoteBrowser then return end
 
@@ -428,6 +601,7 @@ local function UpdateEmoteBrowserPage()
         local name = names[firstIndex + i - 1]
 
         if not name then
+            cell.meta = nil
             cell.frame:Hide()
         else
             cell.frame:Show()
@@ -453,29 +627,21 @@ local function UpdateEmoteBrowserPage()
                     or (TwitchEmotes_animation_metadata and TwitchEmotes_animation_metadata[texturePath]))
                 or nil
 
-            if type(meta) == "table" and meta.grid and meta.imageWidth and meta.imageHeight then
-                local frameWidth = tonumber(meta.frameWidth) or 32
-                local frameHeight = tonumber(meta.frameHeight) or 32
-                cell.icon:SetTexCoord(
-                    0,
-                    frameWidth / meta.imageWidth,
-                    0,
-                    frameHeight / meta.imageHeight
-                )
-            elseif type(meta) == "table" and meta.nFrames and meta.imageHeight and meta.imageHeight > 0 then
-                local frameHeight = tonumber(meta.frameHeight) or 32
+            cell.meta = meta
+
+            if type(meta) == "table" and meta.nFrames then
                 local pf = tonumber(meta.previewFrame) or 0
                 if pf < 0 or pf >= meta.nFrames then pf = 0 end
-                cell.icon:SetTexCoord(
-                    0, 1,
-                    (pf * frameHeight) / meta.imageHeight,
-                    ((pf + 1) * frameHeight) / meta.imageHeight
-                )
+                SetBrowserCellFrame(cell, pf)
             else
                 cell.icon:SetTexCoord(0, 1, 0, 1)
             end
 
             cell.label:SetText(name)
+
+            local off = IsEmoteDisabled(name)
+            cell.icon:SetAlpha(off and 0.35 or 1)
+            cell.label:SetAlpha(off and 0.5 or 1)
         end
     end
 
@@ -494,6 +660,314 @@ local function UpdateEmoteBrowserPage()
     end
 end
 
+local function GetDisabledPanelNames()
+    local names = {}
+    local filter = (disabledFilter or ""):lower()
+
+    for name in pairs(GSCTwitchEmotes_emotes or {}) do
+        if filter == "" or name:lower():find(filter, 1, true) then
+            names[#names + 1] = name
+        end
+    end
+
+    table.sort(names)
+    return names
+end
+
+local function RefreshDisabledPanel()
+    if not disabledPanel then return end
+
+    local names = GetDisabledPanelNames()
+    local totalPages = math.max(1, math.ceil(#names / DISABLED_PER_PAGE))
+    if disabledPage < 1 then disabledPage = 1 end
+    if disabledPage > totalPages then disabledPage = totalPages end
+
+    local firstIndex = (disabledPage - 1) * DISABLED_PER_PAGE + 1
+
+    for i = 1, DISABLED_PER_PAGE do
+        local row = disabledRows[i]
+        local name = names[firstIndex + i - 1]
+        row.emoteName = name
+
+        if not name then
+            row.frame:Hide()
+        else
+            row.frame:Show()
+            row.check:SetChecked(IsEmoteDisabled(name))
+
+            local path = GSCTwitchEmotes_emotes[name]
+            local texturePath = type(path) == "string" and path:match("^(.-%.tga)") or nil
+            row.icon:SetTexture(texturePath)
+
+            local tagH, tagW
+            if type(path) == "string" then
+                tagH, tagW = path:match(":(%d+):(%d+)$")
+            end
+            local aspect = 1
+            if tagH and tagW and tonumber(tagH) > 0 then
+                aspect = tonumber(tagW) / tonumber(tagH)
+            end
+            row.icon:SetSize(math.min(math.floor(DISABLED_ICON_HEIGHT * aspect + 0.5), 44), DISABLED_ICON_HEIGHT)
+
+            local meta = texturePath
+                and ((GSCTwitchEmotes_animation_metadata and GSCTwitchEmotes_animation_metadata[texturePath])
+                    or (TwitchEmotes_animation_metadata and TwitchEmotes_animation_metadata[texturePath]))
+                or nil
+            if type(meta) == "table" and meta.nFrames and meta.imageHeight and meta.imageHeight > 0 then
+                local frameHeight = tonumber(meta.frameHeight) or 32
+                local pf = tonumber(meta.previewFrame) or 0
+                if pf < 0 or pf >= meta.nFrames then pf = 0 end
+                row.icon:SetTexCoord(0, 1, (pf * frameHeight) / meta.imageHeight, ((pf + 1) * frameHeight) / meta.imageHeight)
+            else
+                row.icon:SetTexCoord(0, 1, 0, 1)
+            end
+
+            row.label:SetText(name)
+            if IsEmoteDisabled(name) then
+                row.label:SetTextColor(0.55, 0.55, 0.55)
+                row.icon:SetAlpha(0.45)
+            else
+                row.label:SetTextColor(1, 0.82, 0)
+                row.icon:SetAlpha(1)
+            end
+        end
+    end
+
+    disabledPageText:SetText(string.format("Page %d / %d  (%d emotes)", disabledPage, totalPages, #names))
+    disabledCountText:SetText(string.format("%d disabled", CountDisabledEmotes()))
+
+    if disabledPage <= 1 then disabledPrevButton:Disable() else disabledPrevButton:Enable() end
+    if disabledPage >= totalPages then disabledNextButton:Disable() else disabledNextButton:Enable() end
+end
+
+local function CreateDisabledPanel()
+    if disabledPanel or not emoteBrowser then return end
+
+    local panel = CreateFrame("Frame", nil, emoteBrowser, "BackdropTemplate")
+    panel:SetPoint("TOPLEFT", emoteBrowser, "TOPLEFT", 10, -48)
+    panel:SetPoint("BOTTOMRIGHT", emoteBrowser, "BOTTOMRIGHT", -10, 10)
+    panel:SetFrameLevel(emoteBrowser:GetFrameLevel() + 10)   -- above the emote grid and page buttons
+    panel:EnableMouse(true)
+    if type(panel.EnableMouseWheel) == "function" then
+        panel:EnableMouseWheel(true)
+    end
+    panel:SetBackdrop({ bgFile = "Interface\\AddOns\\GSCTwitchEmotes\\emotes\\solid.tga" })
+    panel:SetBackdropColor(0.04, 0.04, 0.06, 1)
+    panel:Hide()
+    disabledPanel = panel
+
+    panel:SetScript("OnMouseWheel", function(_, delta)
+        if delta > 0 then
+            disabledPage = disabledPage - 1
+        else
+            disabledPage = disabledPage + 1
+        end
+        RefreshDisabledPanel()
+    end)
+    panel:SetScript("OnHide", function()
+        UpdateEmoteBrowserPage()    -- grid shows the new disabled (dimmed) state
+    end)
+
+    local info = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    info:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, -12)
+    info:SetText("Tick an emote to stop it showing in chat. It will appear as plain text instead.")
+
+    local searchLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    searchLabel:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, -42)
+    searchLabel:SetText("Search:")
+
+    disabledSearchBox = CreateFrame("EditBox", nil, panel, "InputBoxTemplate")
+    disabledSearchBox:SetSize(170, 20)
+    disabledSearchBox:SetPoint("LEFT", searchLabel, "RIGHT", 10, 0)
+    disabledSearchBox:SetAutoFocus(false)
+    disabledSearchBox:SetMaxLetters(40)
+    disabledSearchBox:SetScript("OnTextChanged", function(self)
+        disabledFilter = self:GetText() or ""
+        disabledPage = 1
+        RefreshDisabledPanel()
+    end)
+    disabledSearchBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    disabledSearchBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+
+    disabledCountText = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    disabledCountText:SetPoint("LEFT", disabledSearchBox, "RIGHT", 16, 0)
+
+    local backButton = CreateFrame("Button", nil, panel, "GameMenuButtonTemplate")
+    backButton:SetSize(80, 24)
+    backButton:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -12, -34)
+    backButton:SetText("Back")
+    backButton:SetScript("OnClick", function() panel:Hide() end)
+
+    local enableAllButton = CreateFrame("Button", nil, panel, "GameMenuButtonTemplate")
+    enableAllButton:SetSize(90, 24)
+    enableAllButton:SetPoint("RIGHT", backButton, "LEFT", -6, 0)
+    enableAllButton:SetText("Enable all")
+    enableAllButton:SetScript("OnClick", function()
+        GSCTwitchEmotes_Settings.disabledEmotes = {}
+        ApplyDisabledEmotes()
+        RefreshDisabledPanel()
+    end)
+
+    for i = 1, DISABLED_PER_PAGE do
+        local col = (i - 1) % DISABLED_COLUMNS
+        local r = math.floor((i - 1) / DISABLED_COLUMNS)
+
+        local rowFrame = CreateFrame("Frame", nil, panel)
+        rowFrame:SetSize(DISABLED_COL_WIDTH, DISABLED_ROW_HEIGHT)
+        rowFrame:SetPoint("TOPLEFT", panel, "TOPLEFT", 12 + col * DISABLED_COL_WIDTH, -72 - r * DISABLED_ROW_HEIGHT)
+
+        local row = { frame = rowFrame }
+
+        local check = CreateFrame("CheckButton", nil, rowFrame, "UICheckButtonTemplate")
+        check:SetSize(24, 24)
+        check:SetPoint("LEFT", rowFrame, "LEFT", 0, 0)
+        check:SetScript("OnClick", function(self)
+            local name = row.emoteName
+            if not name then return end
+
+            if self:GetChecked() then
+                GSCTwitchEmotes_Settings.disabledEmotes[name] = true
+            else
+                GSCTwitchEmotes_Settings.disabledEmotes[name] = nil
+            end
+
+            ApplyDisabledEmotes()
+            RefreshDisabledPanel()
+        end)
+        check:SetScript("OnEnter", function(self)
+            if GameTooltip then
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:SetText("Disable this emote")
+                GameTooltip:AddLine("Tick to show it as plain text in new chat messages.", 1, 1, 1, true)
+                GameTooltip:Show()
+            end
+        end)
+        check:SetScript("OnLeave", function()
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+        row.check = check
+
+        local icon = rowFrame:CreateTexture(nil, "ARTWORK")
+        icon:SetSize(DISABLED_ICON_HEIGHT, DISABLED_ICON_HEIGHT)
+        icon:SetPoint("LEFT", rowFrame, "LEFT", 30, 0)
+        row.icon = icon
+
+        local label = rowFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        label:SetPoint("LEFT", rowFrame, "LEFT", 78, 0)
+        label:SetWidth(DISABLED_COL_WIDTH - 84)
+        label:SetJustifyH("LEFT")
+        if type(label.SetWordWrap) == "function" then label:SetWordWrap(false) end
+        row.label = label
+
+        disabledRows[i] = row
+    end
+
+    disabledPageText = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    disabledPageText:SetPoint("BOTTOM", panel, "BOTTOM", 0, 14)
+
+    disabledPrevButton = CreateFrame("Button", nil, panel, "GameMenuButtonTemplate")
+    disabledPrevButton:SetSize(90, 26)
+    disabledPrevButton:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 12, 6)
+    disabledPrevButton:SetText("Previous")
+    disabledPrevButton:SetScript("OnClick", function()
+        disabledPage = disabledPage - 1
+        RefreshDisabledPanel()
+    end)
+
+    disabledNextButton = CreateFrame("Button", nil, panel, "GameMenuButtonTemplate")
+    disabledNextButton:SetSize(90, 26)
+    disabledNextButton:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -12, 6)
+    disabledNextButton:SetText("Next")
+    disabledNextButton:SetScript("OnClick", function()
+        disabledPage = disabledPage + 1
+        RefreshDisabledPanel()
+    end)
+end
+
+local function ToggleDisabledPanel()
+    if not disabledPanel then return end
+
+    if disabledPanel:IsShown() then
+        disabledPanel:Hide()
+        return
+    end
+
+    disabledFilter = ""
+    disabledPage = 1
+    if disabledSearchBox then disabledSearchBox:SetText("") end
+    disabledPanel:Show()
+    RefreshDisabledPanel()
+end
+
+-- Switches the window between the emote list and the guild professions.
+local function StyleBrowserTab(tab, selected)
+    if selected then
+        tab:SetBackdropColor(0.14, 0.12, 0.05, 0.95)
+        tab:SetBackdropBorderColor(1, 0.82, 0, 1)
+        tab.text:SetTextColor(1, 0.82, 0)
+    else
+        tab:SetBackdropColor(0.03, 0.03, 0.05, 0.9)
+        tab:SetBackdropBorderColor(0.6, 0.6, 0.6, 1)
+        tab.text:SetTextColor(0.65, 0.65, 0.65)
+    end
+end
+
+local function SetBrowserTab(tab)
+    if not emoteBrowser then return end
+    browserTab = (tab == "professions") and "professions" or "emotes"
+
+    for name, button in pairs(browserTabs) do
+        StyleBrowserTab(button, name == browserTab)
+    end
+
+    local prof = ns and ns.Prof
+
+    if browserTab == "emotes" then
+        if prof and prof.Hide then prof.Hide() end
+        if browserTitleText then browserTitleText:SetText("GSC Twitch Emotes") end
+        if browserContentFrame then browserContentFrame:Show() end
+        if browserPageText then browserPageText:Show() end
+        if browserPrevButton then browserPrevButton:Show() end
+        if browserNextButton then browserNextButton:Show() end
+        if browserDisabledButton then browserDisabledButton:Show() end
+        UpdateEmoteBrowserPage()
+    else
+        if disabledPanel then disabledPanel:Hide() end
+        if browserContentFrame then browserContentFrame:Hide() end
+        if browserPageText then browserPageText:Hide() end
+        if browserPrevButton then browserPrevButton:Hide() end
+        if browserNextButton then browserNextButton:Hide() end
+        if browserDisabledButton then browserDisabledButton:Hide() end
+        if browserTitleText then browserTitleText:SetText("Guild Professions") end
+        if prof and prof.Show then
+            prof.Show(emoteBrowser)
+        elseif browserTitleText then
+            browserTitleText:SetText("Guild Professions (not loaded)")
+        end
+    end
+end
+
+local function CreateBrowserTabs()
+    local labels = { { "emotes", "Emotes" }, { "professions", "Professions" } }
+    for i, info in ipairs(labels) do
+        local tab = CreateFrame("Button", nil, emoteBrowser, "BackdropTemplate")
+        tab:SetSize(112, 26)
+        tab:SetPoint("BOTTOMLEFT", emoteBrowser, "TOPLEFT", 20 + (i - 1) * 116, -3)
+        tab:SetBackdrop({
+            bgFile = "Interface\\AddOns\\GSCTwitchEmotes\\emotes\\solid.tga",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = false,
+            edgeSize = 12,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
+        })
+        tab.text = tab:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        tab.text:SetPoint("CENTER", tab, "CENTER", 0, 1)
+        tab.text:SetText(info[2])
+        tab:SetScript("OnClick", function() SetBrowserTab(info[1]) end)
+        browserTabs[info[1]] = tab
+    end
+end
+
 ToggleEmoteBrowser = function()
     if not emoteBrowser then
         emoteBrowser = CreateFrame("Frame", "GSCTwitchEmotesBrowser", UIParent, "BackdropTemplate")
@@ -509,6 +983,7 @@ ToggleEmoteBrowser = function()
         emoteBrowser:SetScript("OnDragStart", emoteBrowser.StartMoving)
         emoteBrowser:SetScript("OnDragStop", emoteBrowser.StopMovingOrSizing)
         emoteBrowser:SetScript("OnMouseWheel", function(_, delta)
+            if browserTab ~= "emotes" then return end
             if delta > 0 then
                 if currentEmotePage > 1 then
                     currentEmotePage = currentEmotePage - 1
@@ -517,6 +992,34 @@ ToggleEmoteBrowser = function()
             else
                 currentEmotePage = currentEmotePage + 1
                 UpdateEmoteBrowserPage()
+            end
+        end)
+
+        -- Giga animates its menu by re-rendering visible fontstrings on a timer.
+        -- Do the same for our texture icons while the browser is open.
+        local browserElapsed = 0
+        emoteBrowser:SetScript("OnUpdate", function(_, deltaTime)
+            if not emoteBrowser:IsShown() or browserTab ~= "emotes" then return end
+
+            browserElapsed = browserElapsed + deltaTime
+            if browserElapsed < 0.033 then return end
+            browserElapsed = 0
+
+            for i = 1, BROWSER_PER_PAGE do
+                local cell = emoteCells[i]
+                local meta = cell and cell.meta
+                if type(meta) == "table" and meta.nFrames
+                    and cell.frame:IsShown() then
+                    local framenum = 0
+                    if type(TwitchEmotes_GetCurrentFrameNum) == "function" then
+                        framenum = SafeCall(TwitchEmotes_GetCurrentFrameNum, meta) or 0
+                    elseif type(GetTime) == "function" then
+                        framenum = math.floor(
+                            (GetTime() * (tonumber(meta.framerate) or 18)) % meta.nFrames
+                        )
+                    end
+                    SetBrowserCellFrame(cell, framenum)
+                end
             end
         end)
 
@@ -537,10 +1040,12 @@ ToggleEmoteBrowser = function()
         local title = emoteBrowser:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
         title:SetPoint("TOP", 0, -18)
         title:SetText("GSC Twitch Emotes")
+        browserTitleText = title
 
         local content = CreateFrame("Frame", nil, emoteBrowser)
         content:SetSize(BROWSER_COLUMNS * BROWSER_CELL_WIDTH, BROWSER_ROWS * BROWSER_CELL_HEIGHT)
         content:SetPoint("TOPLEFT", emoteBrowser, "TOPLEFT", 26, -54)
+        browserContentFrame = content
 
         for i = 1, BROWSER_PER_PAGE do
             local col = (i - 1) % BROWSER_COLUMNS
@@ -576,6 +1081,12 @@ ToggleEmoteBrowser = function()
             end
         end)
 
+        browserDisabledButton = CreateFrame("Button", nil, emoteBrowser, "GameMenuButtonTemplate")
+        browserDisabledButton:SetSize(120, 24)
+        browserDisabledButton:SetPoint("TOPLEFT", emoteBrowser, "TOPLEFT", 24, -14)
+        browserDisabledButton:SetText("Disabled Emotes")
+        browserDisabledButton:SetScript("OnClick", ToggleDisabledPanel)
+
         local closeButton = CreateFrame("Button", nil, emoteBrowser, "GameMenuButtonTemplate")
         closeButton:SetSize(70, 24)
         closeButton:SetPoint("TOPRIGHT", emoteBrowser, "TOPRIGHT", -24, -14)
@@ -592,12 +1103,19 @@ ToggleEmoteBrowser = function()
             currentEmotePage = currentEmotePage + 1
             UpdateEmoteBrowserPage()
         end)
+
+        CreateDisabledPanel()
+        CreateBrowserTabs()
+        StyleBrowserTab(browserTabs.emotes, true)
+        StyleBrowserTab(browserTabs.professions, false)
     end
 
     local wasShown = emoteBrowser:IsShown()
 
     if not wasShown then
         currentEmotePage = 1
+        if disabledPanel then disabledPanel:Hide() end
+        SetBrowserTab("emotes")
     end
 
     UpdateEmoteBrowserPage()
@@ -711,45 +1229,6 @@ local function OpenSettingsPage()
     end
 end
 
-local function ToggleMinimapMenu()
-    if not minimapMenu then
-        minimapMenu = CreateFrame("Frame", "GSCTwitchEmotesMinimapMenu", UIParent, "BasicFrameTemplateWithInset")
-        minimapMenu:SetSize(230, 170)
-        minimapMenu:SetPoint("CENTER")
-        minimapMenu:SetMovable(true)
-        minimapMenu:EnableMouse(true)
-        minimapMenu:RegisterForDrag("LeftButton")
-        minimapMenu:SetScript("OnDragStart", minimapMenu.StartMoving)
-        minimapMenu:SetScript("OnDragStop", minimapMenu.StopMovingOrSizing)
-        minimapMenu.title = minimapMenu:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        minimapMenu.title:SetPoint("CENTER", minimapMenu.TitleBg, "CENTER", 0, 0)
-        minimapMenu.title:SetText("GSC Twitch Emotes - Minimap")
-        minimapMenu:Hide()
-
-        if type(UISpecialFrames) == "table" then
-            tinsert(UISpecialFrames, minimapMenu:GetName())
-        end
-
-        local order = { "always", "hover", "never" }
-        for i, mode in ipairs(order) do
-            local button = CreateFrame("Button", nil, minimapMenu, "GameMenuButtonTemplate")
-            button:SetSize(190, 28)
-            button:SetPoint("TOP", minimapMenu, "TOP", 0, -40 - ((i - 1) * 34))
-            button:SetText(MODE_LABEL[mode])
-            button:SetScript("OnClick", function()
-                SetMinimapMode(mode)
-                minimapMenu:Hide()
-            end)
-        end
-    end
-
-    if minimapMenu:IsShown() then
-        minimapMenu:Hide()
-    else
-        minimapMenu:Show()
-    end
-end
-
 local function InstallMinimapButton()
     if LibStub then
         LDB = LibStub("LibDataBroker-1.1", true)
@@ -815,12 +1294,13 @@ local function BuildGridFrameString(path, meta, framenum, displayHeight, display
         .. ":" .. left .. ":" .. right .. ":" .. top .. ":" .. bottom .. "|t"
 end
 
--- Animates only GSCTwitchEmotes textures. Giga and the base animator keep
--- handling their own paths; this wrapper is installed at PLAYER_LOGIN so it
--- works no matter which extension addon loaded last.
+-- Animates only GSCTwitchEmotes textures.
+-- Prefer our own GSC_* helpers; fall back to TwitchEmotes helpers when present.
 local function ProcessOwnFontString(fontstring, widthOverride, heightOverride)
     if not fontstring or type(fontstring.GetText) ~= "function" then return end
     if fontstring.IsForbidden and fontstring:IsForbidden() then return end
+
+    local isHovered = GSC_HoverMessageInfo and fontstring.messageInfo == GSC_HoverMessageInfo
 
     local txt = SafeCall(fontstring.GetText, fontstring)
     if type(txt) ~= "string" then return end
@@ -832,6 +1312,17 @@ local function ProcessOwnFontString(fontstring, widthOverride, heightOverride)
         or TwitchEmotes_animation_metadata
     if type(metadata) ~= "table" then return end
 
+    local getFrameNum = GSC_GetCurrentFrameNum
+        or TwitchEmotes_GetCurrentFrameNum
+        or function(animdata)
+            return math.floor((GetTime() * (animdata.framerate or 18)) % animdata.nFrames)
+        end
+
+    local buildWithDims = GSC_BuildEmoteFrameStringWithDimensions
+        or TwitchEmotes_BuildEmoteFrameStringWithDimensions
+    local buildSimple = GSC_BuildEmoteFrameString
+        or TwitchEmotes_BuildEmoteFrameString
+
     local changed = false
 
     local newTxt = txt:gsub(OWN_TAG_PATTERN, function(tag)
@@ -842,12 +1333,7 @@ local function ProcessOwnFontString(fontstring, widthOverride, heightOverride)
             return tag
         end
 
-        local framenum = 0
-        if type(TwitchEmotes_GetCurrentFrameNum) == "function" then
-            framenum = SafeCall(TwitchEmotes_GetCurrentFrameNum, animdata) or 0
-        elseif type(GetTime) == "function" then
-            framenum = math.floor((GetTime() * (animdata.framerate or 18)) % animdata.nFrames)
-        end
+        local framenum = SafeCall(getFrameNum, animdata) or 0
 
         local frameWidth = tonumber(animdata.frameWidth) or 32
         local frameHeight = tonumber(animdata.frameHeight) or 32
@@ -863,22 +1349,22 @@ local function ProcessOwnFontString(fontstring, widthOverride, heightOverride)
                 imagepath, animdata, framenum, displayHeight, displayWidth
             )
         elseif math.abs((tonumber(animdata.aspect) or (frameWidth / frameHeight)) - 1) > 0.03
-            and type(TwitchEmotes_BuildEmoteFrameStringWithDimensions) == "function" then
+            and type(buildWithDims) == "function" then
             local h = tonumber(heightOverride)
             local displayHeight = (h and h > 0) and h or 28
             local trueAspect = tonumber(animdata.aspect) or (frameWidth / frameHeight)
             local displayWidth = math.floor(displayHeight * trueAspect + 0.5)
             frameString = SafeCall(
-                TwitchEmotes_BuildEmoteFrameStringWithDimensions,
+                buildWithDims,
                 imagepath, animdata, framenum, displayHeight, displayWidth
             )
-        elseif widthOverride and heightOverride and type(TwitchEmotes_BuildEmoteFrameStringWithDimensions) == "function" then
+        elseif widthOverride and heightOverride and type(buildWithDims) == "function" then
             frameString = SafeCall(
-                TwitchEmotes_BuildEmoteFrameStringWithDimensions,
+                buildWithDims,
                 imagepath, animdata, framenum, heightOverride, widthOverride
             )
-        elseif type(TwitchEmotes_BuildEmoteFrameString) == "function" then
-            frameString = SafeCall(TwitchEmotes_BuildEmoteFrameString, imagepath, animdata, framenum)
+        elseif type(buildSimple) == "function" then
+            frameString = SafeCall(buildSimple, imagepath, animdata, framenum)
         end
 
         if type(frameString) ~= "string" then return tag end
@@ -893,20 +1379,29 @@ local function ProcessOwnFontString(fontstring, widthOverride, heightOverride)
     end
 
     SafeCall(fontstring.SetText, fontstring, newTxt)
+    if isHovered and type(GSC_RefreshHoverTooltip) == "function" then
+        GSC_RefreshHoverTooltip(fontstring)
+    end
 end
 
 local function InstallAnimatorWrapper()
     if animatorWrapped then return end
 
+    -- If TwitchEmotes animator exists, wrap it so our emotes also animate.
     local original = _G.TwitchEmotesAnimator_UpdateEmoteInFontString
-    if type(original) ~= "function" then return end
-
-    _G.TwitchEmotesAnimator_UpdateEmoteInFontString = function(fontstring, widthOverride, heightOverride)
-        SafeCall(original, fontstring, widthOverride, heightOverride)
-        ProcessOwnFontString(fontstring, widthOverride, heightOverride)
+    if type(original) == "function" then
+        _G.TwitchEmotesAnimator_UpdateEmoteInFontString = function(fontstring, widthOverride, heightOverride)
+            SafeCall(original, fontstring, widthOverride, heightOverride)
+            ProcessOwnFontString(fontstring, widthOverride, heightOverride)
+        end
+        animatorWrapped = true
     end
 
-    animatorWrapped = true
+    -- Always install our own OnUpdate animator so animated emotes work
+    -- even when TwitchEmotes is missing or its animator never runs for us.
+    if type(GSC_InstallStandaloneAnimator) == "function" then
+        SafeCall(GSC_InstallStandaloneAnimator)
+    end
 end
 
 local frame = CreateFrame("Frame")
@@ -915,6 +1410,23 @@ frame:RegisterEvent("PLAYER_LOGIN")
 frame:SetScript("OnEvent", function(_, event, arg1)
     if event == "ADDON_LOADED" and arg1 == addonName then
         EnsureSettings()
+
+        -- Detect whether TwitchEmotes is present. If not, we run fully standalone.
+        local hasTwitch = IsAddOnLoaded("TwitchEmotes")
+            or (type(TwitchEmotes) == "table" and type(TwitchEmotes.AddEmote) == "function")
+        if type(GSC_SetStandalone) == "function" then
+            GSC_SetStandalone(not hasTwitch)
+        end
+
+        -- Always install our own chat filters so GSC emotes work without
+        -- TwitchEmotes. Harmless when both are loaded (both will replace).
+        if type(GSC_InstallChatFilters) == "function" then
+            SafeCall(GSC_InstallChatFilters)
+        end
+        if type(GSC_InstallHyperlinkHandlers) == "function" then
+            SafeCall(GSC_InstallHyperlinkHandlers)
+        end
+
         CopyAnimationMetadata()
         WrapSetupAutoComplete()
         RegisterEmotes()
@@ -928,6 +1440,8 @@ frame:SetScript("OnEvent", function(_, event, arg1)
         if not autocompleteRebuilt then
             RegisterEmotes()
         end
+
+        ApplyDisabledEmotes()
 
         SetMinimapMode(GSCTwitchEmotes_Settings.minimapMode, true)
 
@@ -943,6 +1457,26 @@ end)
 
 SLASH_GSCTWITCHEMOTES1 = "/gsc"
 
-SlashCmdList["GSCTWITCHEMOTES"] = function()
-    ToggleEmoteBrowser()
+local function OpenBrowserOnTab(tab)
+    if not emoteBrowser or not emoteBrowser:IsShown() then
+        ToggleEmoteBrowser()
+    end
+    SetBrowserTab(tab)
+end
+
+SlashCmdList["GSCTWITCHEMOTES"] = function(message)
+    local arg = (message or ""):lower():match("^%s*(.-)%s*$")
+    local prof = ns and ns.Prof
+
+    if arg == "prof" or arg == "professions" then
+        OpenBrowserOnTab("professions")
+    elseif (arg == "prof sync" or arg == "sync") and prof then
+        prof.Command("sync")
+    elseif (arg == "prof status" or arg == "status") and prof then
+        prof.Command("status")
+    elseif arg == "prof clear" and prof then
+        prof.Command("clear")
+    else
+        ToggleEmoteBrowser()
+    end
 end
